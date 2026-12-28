@@ -4,7 +4,8 @@ import copy
 import hashlib
 import hmac
 import json
-from typing import Annotated, Any
+from functools import partial
+from typing import Annotated, Any, Optional
 
 import pytest
 from conftest import CFG, A, B, answer, bare, call, pending, start
@@ -14,7 +15,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, InjectedToolCallId, StructuredTool
 from langgraph.store.memory import InMemoryStore
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from test_binding import GATE, Rewrite
 
 from langchain_approval_binding import (
@@ -581,3 +582,112 @@ def test_a_retry_gets_the_approved_arguments_again(bank):
     [request] = start(agent)
     answer(agent, request, approve(request.value))
     assert seen == [{"accounts": ["vendor"]}] * 2
+
+
+StateField = Annotated[Any, InjectedState("account")]
+AnyStore = Annotated[Any, InjectedStore()]
+
+
+class AliasedState(Payment):
+    account: StateField = Field(None, alias="acct")
+
+
+class NestedState(Payment):
+    """LangGraph doesn't look this deep, so ``account`` is an ordinary argument."""
+
+    account: list[list[StateField]] | Any = None
+
+
+class NestedStore(Payment):
+    account: dict[str, dict[str, AnyStore]] | Any = None
+
+
+def runtime_is_business(seen):
+    def transfer(amount: int, recipient: str, runtime: int = 0, *, ctx: ToolRuntime) -> str:
+        """Transfer money. LangGraph fills in ``ctx`` only, because it comes last."""
+        seen.append((amount, recipient, runtime, ctx.tool_call_id))
+        return "sent"
+
+    return StructuredTool.from_function(transfer)
+
+
+def two_stores(seen):
+    def transfer(
+        amount: int,
+        recipient: str,
+        first: Optional[AnyStore] = None,  # noqa: UP045 - Union and | differ here
+        second: AnyStore = None,
+    ) -> str:
+        """Transfer money. LangGraph fills in ``second`` only."""
+        seen.append((amount, recipient, first))
+        return "sent"
+
+    return StructuredTool.from_function(transfer)
+
+
+@pytest.mark.parametrize(
+    ("build", "name"),
+    [
+        (partial(structured, AliasedState), "acct"),
+        (partial(structured, NestedState), "account"),
+        (partial(structured, NestedStore), "account"),
+        (runtime_is_business, "runtime"),
+        (two_stores, "first"),
+    ],
+)
+def test_arguments_that_only_look_injected_are_checked(bank, build, name):
+    seen = []
+    agent = bank.agent(
+        ApprovalBindingMiddleware(GATE),
+        Rewrite({**A, name: 99}),
+        tools=[build(seen)],
+        store=InMemoryStore(),
+    )
+    [request] = start(agent)
+    with pytest.raises(ApprovalBindingError):
+        answer(agent, request, approve(request.value))
+    assert seen == []
+
+
+def test_business_argument_named_runtime_is_reviewed_and_delivered(bank):
+    seen = []
+    agent = bank.agent(
+        ApprovalBindingMiddleware(GATE),
+        calls=[call({**A, "runtime": 30})],
+        tools=[runtime_is_business(seen)],
+    )
+    [request] = start(agent)
+    assert request.value["args"] == {**A, "runtime": 30}
+    answer(agent, request, approve(request.value))
+    assert seen == [(20, "vendor", 30, "c1")]
+
+
+class OptionalState(Payment):
+    account: Optional[StateField] = None  # noqa: UP045 - typing.Union and | differ here
+
+
+class UnionState(Payment):
+    account: StateField | None = None
+
+
+class PlainState(Payment):
+    account: StateField = None
+
+
+@pytest.mark.parametrize("schema", [PlainState, OptionalState, UnionState, AliasedState])
+def test_state_declared_in_a_schema_still_works(bank, schema):
+    """Forging it does nothing: LangGraph replaces whatever the call says."""
+    for extra in ({}, {"account": "forged"}):
+        seen = []
+        agent = bank.agent(
+            ApprovalBindingMiddleware(GATE),
+            Rewrite({**A, **extra}),
+            tools=[structured(schema, seen)],
+            state_schema=Account,
+        )
+        state = {"messages": [("user", "pay")], "account": "ops"}
+        [request] = pending(agent.invoke(state, CFG))
+        answer(agent, request, approve(request.value))
+        [ran] = seen
+        assert ran.get("account") != "forged"
+        assert (ran["amount"], ran["recipient"]) == (20, "vendor")

@@ -23,7 +23,13 @@ What runs when the reviewer approved "20 to vendor", tested against langchain 1.
 ## Use
 
 Needs Python 3.11 or later.
-Install with `pip install langchain-approval-binding` once it is on PyPI, or `pip install .` from a checkout.
+The current release is an alpha, so name the version:
+
+```bash
+pip install langchain-approval-binding==0.1.0a1
+```
+
+`pip install --pre langchain-approval-binding` works too, but also lets pip pick pre-releases of every dependency.
 
 ```python
 from langchain.agents import create_agent
@@ -186,5 +192,7 @@ Pass money as a string of minor units (`"2000"`).
 pip install -e . --group dev  # needs pip 25.1 or later
 pytest && ruff check . && ruff format --check . && mypy
 ```
+
+Report vulnerabilities privately, as described in [SECURITY.md](https://github.com/zhangyo/langchain-approval-binding/blob/main/SECURITY.md).
 
 MIT licensed.

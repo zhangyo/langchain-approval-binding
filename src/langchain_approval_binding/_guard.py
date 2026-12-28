@@ -7,19 +7,18 @@ import copy
 import inspect
 import logging
 from collections.abc import Callable
-from typing import Any, Literal, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphInterrupt
-from langgraph.prebuilt.tool_node import InjectedState, InjectedStore, ToolRuntime
+from langgraph.prebuilt.tool_node import InjectedState, ToolRuntime
+from langgraph.store.base import BaseStore
 
 from langchain_approval_binding._digest import CanonicalizationError, action_digest
 from langchain_approval_binding._ledger import ApprovalLedger, Claim, Outcome
 
 logger = logging.getLogger("langchain_approval_binding")
-
-_INJECTED_BY_LANGGRAPH = (InjectedState, InjectedStore, ToolRuntime)
 
 
 class ApprovalBindingError(RuntimeError):
@@ -97,7 +96,7 @@ class ToolGuard:
     def _verified(self, call: Any) -> tuple[dict[str, Any], str]:  # noqa: ANN401
         """Check the call against the approval. Return what to run, and its digest."""
         self.reached = True
-        injectable = _injected_params(self._tool)
+        state_params = _state_params(self._tool)
         injected: dict[str, Any] = {}
         # What will run: a deep copy that nothing else has, hashed below. Other middleware
         # can hold on to the originals and change them while the approval is claimed.
@@ -106,7 +105,10 @@ class ToolGuard:
         try:
             reviewable = {}
             for key, value in call["args"].items():
-                if key in injectable and key not in self._approved_args:
+                # Runtimes and stores are recognised by value: only LangGraph has them, and
+                # a business argument can't be one, whatever the parameter is called.
+                supplied = key in state_params or isinstance(value, (ToolRuntime, BaseStore))
+                if supplied and key not in self._approved_args:
                     injected[key] = value
                 else:
                     reviewable[key] = value
@@ -153,29 +155,38 @@ class ToolGuard:
             raise self.error from exc
 
 
-def _injected_params(tool: BaseTool) -> set[str]:
-    """Names of the parameters LangGraph's tool node fills in, whatever the call says.
+def _state_params(tool: BaseTool) -> set[str]:
+    """Names of the parameters LangGraph's tool node fills from graph state.
 
-    Reads the same declarations as the tool node: the input schema and the annotations of
-    the wrapped function. Anything else a call contains counts as an argument, so if the
-    two ever disagree the call is refused rather than run.
+    State can hold any value, so these go by name. That's safe because the tool node
+    replaces or removes whatever the call has under them. It isn't for a name the tool
+    node wouldn't recognise, so this follows its rules exactly: the input schema's field
+    names, not aliases, then the annotations of the wrapped function.
     """
-    schema = inspect.signature(tool.get_input_schema()).parameters
-    declared = {name: param.annotation for name, param in schema.items()}
+    schema: Any = tool.get_input_schema()
+    fields = schema.model_fields if hasattr(schema, "model_fields") else schema.__fields__
+    aliases = {field.alias: name for name, field in fields.items() if field.alias}
     func = getattr(tool, "func", None) or getattr(tool, "coroutine", None)
-    if func is not None:
-        declared = {**get_type_hints(func, include_extras=True), **declared}
-    # The tool node also fills any parameter called "runtime", whatever its type.
-    return {name for name, type_ in declared.items() if name == "runtime" or _is_injected(type_)}
+    declared = get_type_hints(func, include_extras=True) if func else {}
+    for name, param in inspect.signature(schema).parameters.items():
+        if name in fields or name in aliases:
+            declared[aliases.get(name, name)] = param.annotation
+    return {
+        name
+        for name, annotation in declared.items()
+        if _is_state(annotation) or any(_is_state(arg) for arg in get_args(annotation))
+    }
 
 
-def _is_injected(annotation: Any) -> bool:  # noqa: ANN401
-    if isinstance(annotation, _INJECTED_BY_LANGGRAPH):
+def _is_state(annotation: Any) -> bool:  # noqa: ANN401
+    if isinstance(annotation, InjectedState):
         return True
-    for candidate in (annotation, get_origin(annotation)):
-        if isinstance(candidate, type) and issubclass(candidate, _INJECTED_BY_LANGGRAPH):
-            return True
-    return any(_is_injected(arg) for arg in get_args(annotation))
+    if isinstance(annotation, type) and issubclass(annotation, InjectedState):
+        return True
+    # Not ``X | Y``, which Python before 3.14 keeps apart from Union, as LangGraph does.
+    if get_origin(annotation) in (Union, Annotated):
+        return any(_is_state(arg) for arg in get_args(annotation))
+    return False
 
 
 def _outcome(result: Any) -> Outcome:  # noqa: ANN401
