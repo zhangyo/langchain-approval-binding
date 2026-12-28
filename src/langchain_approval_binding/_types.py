@@ -10,6 +10,8 @@ from typing import Any, Literal, NotRequired
 from langgraph.prebuilt.tool_node import ToolRuntime
 from typing_extensions import TypedDict
 
+from langchain_approval_binding._digest import CANON, DIGEST_ALG
+
 DecisionType = Literal["approve", "edit", "reject", "respond"]
 
 RefusalReason = Literal[
@@ -64,27 +66,50 @@ class Decision(TypedDict):
 
 @dataclass(frozen=True)
 class ApprovalContext:
-    """What an ``approval_verifier`` gets to decide on."""
+    """What an ``approval_verifier`` gets to decide on.
+
+    To authenticate an approval, check a signature or your own record that covers
+    ``approval_id``, ``approver``, ``thread_id``, ``tool_call_id``, ``digest``,
+    ``digest_alg`` and ``canon`` together. Leave out ``approval_id`` and whoever resumes
+    the thread can make up a new one, which gets around single use.
+
+    The digest doesn't cover state, store or runtime values the tool reads. If they
+    decide what it does, check them here through ``runtime``.
+    """
 
     tool_name: str
     args: dict[str, Any]
     """The arguments that will run, after any reviewer edit."""
     digest: str
-    """Digest of ``tool_name`` and ``args``."""
+    """Digest of ``tool_name`` and ``args``. After an edit, not the one in the binding."""
     thread_id: str
+    tool_call_id: str
     approval_id: str | None
     approver: str | None
     """As claimed in the answer. Nothing has checked it yet: that's the verifier's job."""
     decision: Mapping[str, Any]
+    """The answer as received, including any fields you added, such as a signature."""
     runtime: ToolRuntime = field(repr=False)
+    digest_alg: str = DIGEST_ALG
+    canon: str = CANON
 
 
 @dataclass(frozen=True)
 class ApprovalEvent:
-    """Passed to ``on_event``. A resumed run repeats events for its earlier answers."""
+    """Passed to ``on_event``. A resumed run repeats events for its earlier answers.
+
+    - ``dispatched``: about to start the tool. Doesn't say that it succeeded.
+    - ``dispatch_mismatch``: the call was changed after approval, so it was stopped.
+    - ``not_dispatched``: approved, but the call finished without reaching the final check.
+      Middleware listed later answered it, or ran another tool in its place.
+    - ``approval_denied`` and ``answered``: the reviewer rejected, or answered instead.
+    - The rest are refused answers. The call goes back for review.
+    """
 
     outcome: Literal[
         "dispatched",
+        "dispatch_mismatch",
+        "not_dispatched",
         "approval_denied",
         "answered",
         "approval_mismatch",
@@ -95,13 +120,27 @@ class ApprovalEvent:
     tool_name: str
     tool_call_id: str
     thread_id: str
-    digest: str
-    """Digest of the call as it stands now."""
+    reviewed_digest: str
+    """The call put to the reviewer, as it stands now."""
     presented_digest: str | None = None
-    """Digest in the reviewer's answer."""
+    """The digest in the reviewer's answer."""
+    approved_digest: str | None = None
+    """The call the answer authorises: after an edit, the edited one. ``None`` if the
+    answer didn't approve anything or wasn't accepted as genuine."""
+    dispatched_digest: str | None = None
+    """The call as checked just before the tool starts. Equal to ``approved_digest`` when
+    ``dispatched``. For ``dispatch_mismatch``, the call that was stopped, or ``None`` if
+    it has no digest."""
+    digest_alg: str = DIGEST_ALG
+    canon: str = CANON
     approval_id: str | None = None
     approver: str | None = None
     detail: str = ""
+
+    @property
+    def digest(self) -> str:
+        """Earlier name of ``reviewed_digest``. After an edit, this is not what ran."""
+        return self.reviewed_digest
 
 
 def _decision(
@@ -110,10 +149,14 @@ def _decision(
     approver: str | None,
     approval_id: str | None,
 ) -> Decision:
+    if approval_id == "":
+        # Making one up here would turn a lost ID into a new approval on every retry.
+        msg = "`approval_id` is empty. Pass the stored ID, or None to create one."
+        raise ValueError(msg)
     decision = Decision(
         type=kind,
         binding=request["binding"],
-        approval_id=approval_id or uuid.uuid4().hex,
+        approval_id=uuid.uuid4().hex if approval_id is None else approval_id,
     )
     if approver is not None:
         decision["approver"] = approver

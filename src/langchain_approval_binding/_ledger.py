@@ -12,10 +12,20 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 ClaimResult = Literal["claimed", "consumed", "mismatch"]
-"""``consumed``: already used. ``mismatch``: already used, for a different call."""
+"""``consumed``: already used. ``mismatch``: already used, for a different call.
+
+Neither runs the tool. A different call is one that differs in any `Claim` field except
+``approver``, which is only what the answer said and doesn't change what the call does.
+"""
 
 Outcome = Literal["completed", "failed"]
 Status = Literal["claimed", "completed", "failed", "unknown"]
+"""``claimed`` means spent, not started: the process may have died in between.
+
+``dispatched`` is an audit event, not a status. The claim is the last thing before the
+tool starts, and a new approval is needed either way, so storing it would add a write
+that changes nothing about recovery.
+"""
 
 
 @dataclass(frozen=True)
@@ -63,12 +73,8 @@ class ApprovalLedger(Protocol):
 
 
 def _against(existing: Claim, new: Claim) -> ClaimResult:
-    same = (existing.tool_name, existing.canon, existing.digest) == (
-        new.tool_name,
-        new.canon,
-        new.digest,
-    )
-    return "consumed" if same else "mismatch"
+    same_call = replace(existing, approver=None) == replace(new, approver=None)
+    return "consumed" if same_call else "mismatch"
 
 
 def _with_unknown(entry: LedgerEntry, now: float, unknown_after: float | None) -> LedgerEntry:
