@@ -98,7 +98,9 @@ class ApprovalBindingMiddleware(AgentMiddleware[Any, Any, Any]):
 
     List it last in ``middleware``, so reviewers see the call after other middleware
     has changed it. If something listed later changes the call anyway, the run fails
-    with `ApprovalBindingError` rather than running it.
+    with `ApprovalBindingError` rather than running it. Middleware listed later can still
+    replace the tool object itself. That can't be prevented, only reported: see
+    ``not_dispatched`` in `ApprovalEvent`.
     """
 
     def __init__(
@@ -121,8 +123,10 @@ class ApprovalBindingMiddleware(AgentMiddleware[Any, Any, Any]):
                 resuming an old checkpoint can use one again.
             approval_verifier: Called with an `ApprovalContext` before an approved or
                 edited call runs. Return ``True`` to accept. Check the approver's
-                identity, a signature or your own approval record here.
-            on_event: Called for each outcome, for audit logs.
+                identity, a signature or your own approval record here. Rejections and
+                responses aren't verified: they never run the tool.
+            on_event: Called for each outcome, for audit logs. If it raises on
+                ``dispatched``, the tool doesn't run and the approval stays spent.
             description_prefix: Starts the default description shown to reviewers.
 
         Raises:
@@ -175,8 +179,10 @@ class ApprovalBindingMiddleware(AgentMiddleware[Any, Any, Any]):
             if guard.error is not None:
                 raise guard.error
             if guard.refused is None:
+                if not guard.reached:
+                    self._not_dispatched(pending, verdict)
                 return cast("ToolResult", result)
-            refused = self._refuse(pending, answer, _spent(guard))
+            refused = self._refuse(pending, answer, _spent(guard), verdict)
 
     async def awrap_tool_call(
         self,
@@ -208,8 +214,10 @@ class ApprovalBindingMiddleware(AgentMiddleware[Any, Any, Any]):
             if guard.error is not None:
                 raise guard.error
             if guard.refused is None:
+                if not guard.reached:
+                    self._not_dispatched(pending, verdict)
                 return cast("ToolResult", result)
-            refused = self._refuse(pending, answer, _spent(guard))
+            refused = self._refuse(pending, answer, _spent(guard), verdict)
 
     def _pending(self, request: ToolCallRequest) -> _Pending | None:
         config = self._interrupt_on.get(request.tool_call["name"])
@@ -226,7 +234,11 @@ class ApprovalBindingMiddleware(AgentMiddleware[Any, Any, Any]):
         call = pending.call
         description = pending.config.get("description")
         if callable(description):
-            description = description(call, pending.request.state, pending.request.runtime)  # type: ignore[arg-type]
+            description = description(
+                copy.deepcopy(call),
+                pending.request.state,
+                pending.request.runtime,  # type: ignore[arg-type]
+            )
         elif description is None:
             description = (
                 f"{self._description_prefix}\n\nTool: {call['name']}\nArgs: {call['args']}"
@@ -263,9 +275,14 @@ class ApprovalBindingMiddleware(AgentMiddleware[Any, Any, Any]):
         if kind in ("reject", "respond"):
             return self._message(pending, answer)
 
+        approver = answer.get("approver")
+        if not (approver is None or isinstance(approver, str)):
+            return _Refused("invalid_decision", "`approver` isn't a string")
         approval_id = answer.get("approval_id")
-        if self._ledger is not None and not (isinstance(approval_id, str) and approval_id):
+        if approval_id is None and self._ledger is not None:
             return _Refused("invalid_decision", "single-use approvals need an `approval_id`")
+        if approval_id is not None and not (isinstance(approval_id, str) and approval_id):
+            return _Refused("invalid_decision", "`approval_id` isn't a non-empty string")
 
         call = pending.call
         if kind == "edit":
@@ -280,8 +297,9 @@ class ApprovalBindingMiddleware(AgentMiddleware[Any, Any, Any]):
             args=copy.deepcopy(call["args"]),
             digest=digest,
             thread_id=pending.thread_id,
+            tool_call_id=pending.tool_call_id,
             approval_id=approval_id,
-            approver=answer.get("approver"),
+            approver=approver,
             decision=answer,
             runtime=pending.request.runtime,
         )
@@ -305,10 +323,12 @@ class ApprovalBindingMiddleware(AgentMiddleware[Any, Any, Any]):
         )
         guard = ToolGuard(
             pending.tool,
-            approved_args=context.args,
+            approved_args=approved.tool_call["args"],
             claim=claim,
             ledger=self._ledger,
-            on_dispatch=lambda: self._emit("dispatched", pending, context.decision),
+            on_event=lambda outcome, digest: self._emit(
+                outcome, pending, context.decision, approved=approved, dispatched_digest=digest
+            ),
         )
         request = pending.request.override(
             tool_call=approved.tool_call, tool=cast("BaseTool", guard)
@@ -336,7 +356,23 @@ class ApprovalBindingMiddleware(AgentMiddleware[Any, Any, Any]):
             status=cast("Any", status),
         )
 
-    def _refuse(self, pending: _Pending, answer: Any, refused: _Refused) -> RefusalReason:  # noqa: ANN401
+    def _not_dispatched(self, pending: _Pending, approved: _Approved) -> None:
+        detail = "middleware listed later answered the call or replaced the tool"
+        logger.warning(
+            "Approved call to %s (%s) never reached the final check: %s",
+            pending.call["name"],
+            pending.tool_call_id,
+            detail,
+        )
+        self._emit("not_dispatched", pending, approved.context.decision, detail, approved=approved)
+
+    def _refuse(
+        self,
+        pending: _Pending,
+        answer: Any,  # noqa: ANN401
+        refused: _Refused,
+        approved: _Approved | None = None,
+    ) -> RefusalReason:
         logger.warning(
             "Refused approval for %s (%s): %s: %s",
             pending.call["name"],
@@ -344,10 +380,19 @@ class ApprovalBindingMiddleware(AgentMiddleware[Any, Any, Any]):
             refused.reason,
             refused.detail,
         )
-        self._emit(refused.reason, pending, answer, refused.detail)
+        self._emit(refused.reason, pending, answer, refused.detail, approved=approved)
         return refused.reason
 
-    def _emit(self, outcome: Any, pending: _Pending, answer: Any, detail: str = "") -> None:  # noqa: ANN401
+    def _emit(
+        self,
+        outcome: Any,  # noqa: ANN401
+        pending: _Pending,
+        answer: Any,  # noqa: ANN401
+        detail: str = "",
+        *,
+        approved: _Approved | None = None,
+        dispatched_digest: str | None = None,
+    ) -> None:
         if self._on_event is None:
             return
         fields = answer if isinstance(answer, Mapping) else {}
@@ -358,8 +403,10 @@ class ApprovalBindingMiddleware(AgentMiddleware[Any, Any, Any]):
                 tool_name=pending.call["name"],
                 tool_call_id=pending.tool_call_id,
                 thread_id=pending.thread_id,
-                digest=pending.digest,
+                reviewed_digest=pending.digest,
                 presented_digest=binding.get("digest") if isinstance(binding, Mapping) else None,
+                approved_digest=approved.digest if approved else None,
+                dispatched_digest=dispatched_digest,
                 approval_id=fields.get("approval_id"),
                 approver=fields.get("approver"),
                 detail=detail,

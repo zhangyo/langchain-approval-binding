@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "langchain-approval-binding"
-version = "0.1.0"
-description = "LangChain agent middleware that runs only the exact tool call a human approved, at most once per approval."
+version = "0.1.0a1"
+description = "Approval binding and optional single-use enforcement for LangChain agents."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -15,10 +15,25 @@ keywords = ["langchain", "langgraph", "human-in-the-loop", "approval", "agents"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Typing :: Typed",
 ]
-dependencies = ["langchain>=1.7,<2", "langgraph>=1.3.2,<2", "rfc8785>=0.1.4,<0.2"]
+dependencies = [
+  "langchain>=1.7,<2",
+  "langchain-core>=1.9.4,<2",
+  "langgraph>=1.3.2,<2",
+  "pydantic>=2.7.4,<3",
+  "rfc8785>=0.1.4,<0.2",
+  "typing-extensions>=4.12",
+]
+
+[project.urls]
+Repository = "https://github.com/zhangyo/langchain-approval-binding"
+Issues = "https://github.com/zhangyo/langchain-approval-binding/issues"
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=1", "ruff", "mypy", "langgraph-checkpoint-sqlite>=3"]

@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import inspect
 import logging
-from collections.abc import Callable, Mapping
-from typing import Any, Literal
+from collections.abc import Callable
+from typing import Any, Literal, get_args, get_origin, get_type_hints
 
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphInterrupt
-from langgraph.prebuilt.tool_node import ToolRuntime
-from langgraph.store.base import BaseStore
+from langgraph.prebuilt.tool_node import InjectedState, InjectedStore, ToolRuntime
 
 from langchain_approval_binding._digest import CanonicalizationError, action_digest
 from langchain_approval_binding._ledger import ApprovalLedger, Claim, Outcome
 
 logger = logging.getLogger("langchain_approval_binding")
+
+_INJECTED_BY_LANGGRAPH = (InjectedState, InjectedStore, ToolRuntime)
 
 
 class ApprovalBindingError(RuntimeError):
@@ -31,7 +34,10 @@ class ToolGuard:
     """Wraps one tool for one approved call.
 
     LangGraph's tool node calls ``invoke`` after every middleware has run, so checking
-    here covers middleware listed after the approval middleware too.
+    here covers middleware listed after the approval middleware too. It covers only
+    ``invoke`` and ``ainvoke`` on this object: middleware that puts another tool in the
+    request, or calls the wrapped tool some other way, goes around it. If ``invoke`` was
+    never called, ``reached`` stays false, so the caller can at least report it.
     """
 
     def __init__(
@@ -41,13 +47,14 @@ class ToolGuard:
         approved_args: dict[str, Any],
         claim: Claim,
         ledger: ApprovalLedger | None,
-        on_dispatch: Callable[[], None],
+        on_event: Callable[[Literal["dispatched", "dispatch_mismatch"], str | None], None],
     ) -> None:
         self._tool = tool
         self._approved_args = approved_args
         self._claim = claim
         self._ledger = ledger
-        self._on_dispatch = on_dispatch
+        self._on_event = on_event
+        self.reached = False
         self.refused: Literal["consumed", "mismatch"] | None = None
         self.error: ApprovalBindingError | None = None
 
@@ -60,12 +67,12 @@ class ToolGuard:
         return type(self._tool)
 
     def invoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:  # noqa: ANN401
-        self._check_unchanged(input)
+        call, digest = self._verified(input)
         if self._ledger is not None:
             self._accept(self._ledger.claim(self._claim))
-        self._on_dispatch()
+        self._on_event("dispatched", digest)
         try:
-            result = self._tool.invoke(input, config, **kwargs)
+            result = self._tool.invoke(call, config, **kwargs)
         except Exception as exc:
             self._finish("failed")
             self._reject_nested_interrupt(exc)
@@ -74,12 +81,12 @@ class ToolGuard:
         return result
 
     async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:  # noqa: ANN401
-        self._check_unchanged(input)
+        call, digest = self._verified(input)
         if self._ledger is not None:
             self._accept(await asyncio.to_thread(self._ledger.claim, self._claim))
-        self._on_dispatch()
+        self._on_event("dispatched", digest)
         try:
-            result = await self._tool.ainvoke(input, config, **kwargs)
+            result = await self._tool.ainvoke(call, config, **kwargs)
         except Exception as exc:
             await asyncio.to_thread(self._finish, "failed")
             self._reject_nested_interrupt(exc)
@@ -87,34 +94,38 @@ class ToolGuard:
         await asyncio.to_thread(self._finish, _outcome(result))
         return result
 
-    def _check_unchanged(self, call: Any) -> None:  # noqa: ANN401
+    def _verified(self, call: Any) -> tuple[dict[str, Any], str]:  # noqa: ANN401
+        """Check the call against the approval. Return what to run, and its digest."""
+        self.reached = True
+        injectable = _injected_params(self._tool)
+        injected: dict[str, Any] = {}
+        # What will run: a deep copy that nothing else has, hashed below. Other middleware
+        # can hold on to the originals and change them while the approval is claimed.
+        args = copy.deepcopy(self._approved_args)
+        digest = None
         try:
-            same = (
-                isinstance(call, Mapping)
-                and action_digest(call["name"], self._reviewable(call["args"]))
-                == self._claim.digest
+            reviewable = {}
+            for key, value in call["args"].items():
+                if key in injectable and key not in self._approved_args:
+                    injected[key] = value
+                else:
+                    reviewable[key] = value
+            digest = action_digest(call["name"], reviewable)
+            unchanged = (
+                digest == self._claim.digest == action_digest(call["name"], args)
+                and call["id"] == self._claim.tool_call_id
             )
-        except (CanonicalizationError, KeyError, TypeError):
-            same = False
-        if not same:
+        except (CanonicalizationError, AttributeError, KeyError, TypeError):
+            unchanged = False
+        if digest is None or not unchanged:
             self.error = ApprovalBindingError(
                 f"Tool call {self._claim.tool_name!r} was changed after it was approved, by "
                 "middleware listed after ApprovalBindingMiddleware. The tool was not run. "
                 "List ApprovalBindingMiddleware last so reviewers see the final call."
             )
+            self._on_event("dispatch_mismatch", digest)
             raise self.error
-
-    def _reviewable(self, args: Mapping[str, Any]) -> dict[str, Any]:
-        """Drop what LangGraph injects (state, store, runtime): the model can't set it."""
-        by_schema = not isinstance(self._tool.args_schema, dict)
-        declared = self._tool.args
-        return {
-            key: value
-            for key, value in args.items()
-            if key in self._approved_args
-            or key in declared
-            or not (by_schema or isinstance(value, (ToolRuntime, BaseStore)))
-        }
+        return {**call, "args": {**args, **injected}}, digest
 
     def _accept(self, result: str) -> None:
         if result == "claimed":
@@ -140,6 +151,31 @@ class ToolGuard:
                 "approvals don't allow. Move the interrupt out of the tool."
             )
             raise self.error from exc
+
+
+def _injected_params(tool: BaseTool) -> set[str]:
+    """Names of the parameters LangGraph's tool node fills in, whatever the call says.
+
+    Reads the same declarations as the tool node: the input schema and the annotations of
+    the wrapped function. Anything else a call contains counts as an argument, so if the
+    two ever disagree the call is refused rather than run.
+    """
+    schema = inspect.signature(tool.get_input_schema()).parameters
+    declared = {name: param.annotation for name, param in schema.items()}
+    func = getattr(tool, "func", None) or getattr(tool, "coroutine", None)
+    if func is not None:
+        declared = {**get_type_hints(func, include_extras=True), **declared}
+    # The tool node also fills any parameter called "runtime", whatever its type.
+    return {name for name, type_ in declared.items() if name == "runtime" or _is_injected(type_)}
+
+
+def _is_injected(annotation: Any) -> bool:  # noqa: ANN401
+    if isinstance(annotation, _INJECTED_BY_LANGGRAPH):
+        return True
+    for candidate in (annotation, get_origin(annotation)):
+        if isinstance(candidate, type) and issubclass(candidate, _INJECTED_BY_LANGGRAPH):
+            return True
+    return any(_is_injected(arg) for arg in get_args(annotation))
 
 
 def _outcome(result: Any) -> Outcome:  # noqa: ANN401

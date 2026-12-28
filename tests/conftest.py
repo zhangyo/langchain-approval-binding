@@ -39,8 +39,8 @@ class Bank:
 
         self.tool = transfer
 
-    def agent(self, *middleware, calls=None, checkpointer=None, tools=None, **kwargs):
-        turns = [AIMessage("", tool_calls=calls or [call(dict(A))])]
+    def agent(self, *middleware, calls=None, checkpointer=None, tools=None, turns=1, **kwargs):
+        turns = [AIMessage("", tool_calls=calls or [call(dict(A))])] * turns
         model = ScriptedModel(messages=iter(turns + [AIMessage("done")] * 10))
         return create_agent(
             model,

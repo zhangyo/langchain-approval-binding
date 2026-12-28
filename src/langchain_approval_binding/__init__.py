@@ -1,4 +1,4 @@
-"""Run only the exact tool call a human approved, at most once per approval."""
+"""Approval binding and optional single-use enforcement for LangChain agents."""
 
 from langchain_approval_binding._digest import (
     CANON,
